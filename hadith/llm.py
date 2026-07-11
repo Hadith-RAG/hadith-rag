@@ -6,9 +6,14 @@ Supports both streaming and non-streaming modes.
 import json
 import re
 
-import ollama
-
 from config import settings
+
+
+def _ollama():
+    """Import ollama lazily so modules that never call the LLM can import cleanly."""
+    import ollama
+
+    return ollama
 
 
 def chat_stream(
@@ -28,7 +33,7 @@ def chat_stream(
     """
     model = model or settings.llm_model
 
-    stream = ollama.chat(
+    stream = _ollama().chat(
         model=model,
         messages=[
             {"role": "system", "content": system_prompt},
@@ -65,7 +70,7 @@ def chat(
     """
     model = model or settings.llm_model
 
-    response = ollama.chat(
+    response = _ollama().chat(
         model=model,
         messages=[
             {"role": "system", "content": system_prompt},
