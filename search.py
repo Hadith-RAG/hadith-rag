@@ -21,7 +21,7 @@ from config import settings
 from agents.reasoning import reason
 from agents.router import route
 from agents.judge import judge_and_answer, direct_answer
-from retriever.vector.retriever import VectorRetriever
+from retriever.factory import get_retriever
 
 
 def print_header():
@@ -30,6 +30,7 @@ def print_header():
     print("  HadithRAG — Agentic Search")
     print(f"  Models: {settings.small_llm_model} (reasoning/routing)")
     print(f"          {settings.llm_model} (judge/answer)")
+    print(f"  Retrieval mode: {settings.retrieval_mode}")
     print("=" * 60)
     print()
 
@@ -48,9 +49,12 @@ def print_references(citations: list[dict]):
 
     print("\n--- Referenced Hadiths ---\n")
     for c in citations:
-        print(
-            f"[{c['index']}] {c['book']} | Hadith #{c['number']} (score: {c['score']:.3f})"
-        )
+        # Prefer the canonical reference/slug when the retriever provides them.
+        label = c.get("reference") or f"{c['book']} | Hadith #{c['number']}"
+        url = c.get("url")
+        print(f"[{c['index']}] {label} (score: {c['score']:.3f})")
+        if url:
+            print(f"    {url}")
         # Truncate long texts for display
         text = c["text"]
         if len(text) > 200:
@@ -89,10 +93,15 @@ def main():
         return
 
     # ─── Branch: Retrieve + Judge ─────────────────────────────
-    print_stage(3, "Retrieval", "Searching ChromaDB...")
-    retriever = VectorRetriever()
+    print_stage(3, "Retrieval", f"Searching ({settings.retrieval_mode})...")
+    retriever = get_retriever()
     search_query = reasoning.get("reformulated_query") or query
     results = retriever.retrieve(search_query)
+    if not results:
+        print("  No hadiths found.")
+        judge_and_answer(query, [])
+        print()
+        return
     print(f"  Found {len(results)} hadiths (top score: {results[0].score:.3f})")
 
     # ─── Stage 4: Judge ───────────────────────────────────────

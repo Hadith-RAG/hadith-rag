@@ -62,7 +62,10 @@ def judge_and_answer(
     citations = []
 
     for i, r in enumerate(results, 1):
-        ref = f"[{r.record.book} #{r.record.number}]"
+        # Use the canonical reference when the retriever supplies it (tree lane),
+        # otherwise fall back to the legacy [book #number] form (vector lane).
+        reference = getattr(r.record, "reference", None)
+        ref = f"[{reference}]" if reference else f"[{r.record.book} #{r.record.number}]"
         context_parts.append(f"{ref} (similarity: {r.score:.3f})\n{r.record.text}")
         citations.append(
             {
@@ -71,6 +74,10 @@ def judge_and_answer(
                 "number": r.record.number,
                 "text": r.record.text,
                 "score": r.score,
+                "reference": reference,
+                "slug": getattr(r.record, "slug", None),
+                "url": getattr(r.record, "url", None),
+                "narrator": getattr(r.record, "narrator", None),
             }
         )
 
