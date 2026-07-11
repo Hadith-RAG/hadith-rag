@@ -3,3 +3,11 @@ __pycache__/
 .venv/
 .env
 venv/
+
+# Eval run outputs (regenerate with: python -m eval.run / eval.report)
+results/
+
+# Seeded data artifacts are regenerable; ignore by default.
+# Comment these out if you want to commit the seeded corpus + tree.
+data/*.jsonl
+data/*.json
