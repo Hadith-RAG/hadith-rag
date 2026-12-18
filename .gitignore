@@ -11,3 +11,10 @@ results/
 # Comment these out if you want to commit the seeded corpus + tree.
 data/*.jsonl
 data/*.json
+# Downloaded source corpora
+data/raw/
+data/*.npy
+data/llm_cache/
+
+# Word / PowerPoint lock files
+~$*

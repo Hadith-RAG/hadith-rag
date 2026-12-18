@@ -1,352 +1,95 @@
-# HadithRAG — Agentic Hadith Search System
+# HadithRAG
 
-A search and question-answering system over **Sahih al-Bukhari** hadiths, powered by a
-**3-stage agentic LLM pipeline**. Ask a question in plain English — intelligent agents decide
-whether to retrieve hadiths, validate relevance, and compose a scholarly answer with citations.
+Research prototype: **does Sahih al-Bukhari's own Book > Chapter structure help a computer find
+the right hadith?** It searches the full collection with five methods, compares them on the same
+questions, and replies with the exact hadith text and its reference.
 
-It supports **two retrieval strategies** behind a single switch:
+Everything runs locally on a normal laptop (no graphics card, no paid API).
 
-- **`vector`** — classic ChromaDB semantic search (the original default).
-- **`tree`** — **PageIndex-style, vectorless, reasoning-based** retrieval that walks Bukhari's
-  Book → Chapter hierarchy. Better fit for this highly-structured, numbered corpus.
-- **`hybrid`** — tree first, vector fallback.
+## The data
 
-A built-in **evaluation harness** (Hit@k, MRR, book-routing accuracy) lets you *prove* which
-strategy is better instead of guessing. See **`ROADMAP.md`** (strategy) and
-**`IMPLEMENTATION.md`** (what/why/how-to-run).
+| | |
+| --- | --- |
+| Hadiths | 7,345 |
+| Books / chapters | 97 / 3,473 |
+| Structure and text | [LK Hadith Corpus](https://github.com/ShathaTm/LK-Hadith-Corpus) (Leeds and King Saud universities) |
+| Numbering and word spacing | checked against a second copy of the same translation ([hadith-api](https://github.com/fawazahmed0/hadith-api)) |
 
-**Stack:** Python · ChromaDB · Ollama · nomic-embed-text · llama3.2:3b · llama3.1:8b
+Two problems in the source were found and repaired (`seed/lk.py`):
 
----
+- **Missing spaces** ("upon theintentions"). Only spaces are added; the code stops if any letter changes.
+- **Shifted numbers.** 2,195 hadith numbers differed from the standard numbering, so citations would
+  have pointed to the wrong hadith. 7,266 numbers are now confirmed by matching the text; the other
+  79 are marked `number_verified: false`.
 
-## Architecture — Agentic Flow
+## The methods
 
-```
-USER INPUT
-    │
-    ▼
-┌─────────────────────────────────────┐
-│  Stage 1: REASONING AGENT          │
-│  Model: llama3.2:3b                │
-│  Job: Understand query, extract    │
-│       intent, reformulate for      │
-│       better retrieval             │
-└──────────────┬──────────────────────┘
-               │
-               ▼
-┌─────────────────────────────────────┐
-│  Stage 2: ROUTING AGENT            │
-│  Model: llama3.2:3b                │
-│  Job: Decide — does this query     │
-│       need hadith retrieval or     │
-│       a direct answer?             │
-└──────────┬──────────┬───────────────┘
-           │          │
-     ┌─────┘          └─────┐
-     ▼                      ▼
- [RETRIEVE]           [DIRECT ANSWER]
-     │                      │
-     ▼                      ▼
-┌──────────────┐   ┌──────────────────┐
-│ ChromaDB     │   │ LLM answers      │
-│ Vector Search│   │ without hadiths  │
-│ (top 3)      │   │ (greetings, etc) │
-└──────┬───────┘   └──────────────────┘
-       │
-       ▼
-┌─────────────────────────────────────┐
-│  Stage 3: JUDGE AGENT              │
-│  Model: llama3.1:8b                │
-│  Job: Validate retrieved hadiths   │
-│       are relevant. If yes →       │
-│       compose answer with          │
-│       citations. If no → "I don't  │
-│       have knowledge on this."     │
-└─────────────────────────────────────┘
-       │
-       ▼
-    RESPONSE
-```
+| Name | How it finds hadiths |
+| --- | --- |
+| `keyword-text` | BM25 word matching on the hadith text |
+| `keyword` | BM25, also using the book title, chapter title and narrator |
+| `vector` | similarity of meaning (embeddings), exact search |
+| `tree` | an LLM reads the table of contents and picks 3 of 97 books, then the same vector ranking runs inside them |
+| `hybrid` | merges the keyword, vector and tree rankings |
 
----
+The tree method adapts the idea of [PageIndex](https://github.com/VectifyAI/PageIndex) to a
+collection that already has an expert-made table of contents.
 
-## Project Structure
+## How answers are kept safe
 
-```
-hadith-rag/
-│
-├── search.py              # CLI entry point — runs the full agentic pipeline
-├── config.py              # Centralized settings (env vars, RETRIEVAL_MODE, UTF-8 fix)
-├── data.py                # 100 hadiths from Sahih al-Bukhari (legacy vector source)
-├── requirements.txt       # Python dependencies
-├── .env                   # Environment configuration
-│
-├── hadith/                # Shared kernel package
-│   ├── __init__.py        # Re-exports core types
-│   ├── models.py          # HadithRecord/HadithResult + Hadith/TreeNode (new)
-│   └── llm.py             # Ollama chat wrappers (lazy import)
-│
-├── seed/                  # Clean-seeding pipeline (opt-in building block)
-│   ├── clean.py           # HTML strip, entity decode, narrator parse
-│   ├── slugs.py           # slug / reference / node-id chain (single source of truth)
-│   ├── fetch.py           # data.py (offline) + sunnah.com API source adapters
-│   ├── validate.py        # integrity gate
-│   ├── run.py             # → data/bukhari.hadiths.jsonl
-│   └── build_tree.py      # → data/bukhari.tree.json + books.json
-│
-├── retriever/             # Retrieval package
-│   ├── factory.py         # get_retriever() by RETRIEVAL_MODE + HybridRetriever
-│   ├── vector/            # ChromaDB vector retriever (legacy default)
-│   │   ├── retriever.py    # VectorRetriever — semantic similarity search
-│   │   └── ingest.py       # Embed hadiths → store in ChromaDB
-│   └── tree/              # PageIndex-style vectorless retrieval (opt-in)
-│       ├── corpus.py       # loads JSONL + tree
-│       └── search.py       # TreeRetriever — reasons book → chapter → hadiths
-│
-├── agents/                # Agentic LLM pipeline
-│   ├── reasoning.py       # Stage 1 — query understanding (llama3.2:3b)
-│   ├── router.py          # Stage 2 — retrieve or direct (llama3.2:3b)
-│   └── judge.py           # Stage 3 — validate & answer (llama3.1:8b)
-│
-├── eval/                  # Accuracy harness (opt-in building block)
-│   ├── goldset.jsonl       # curated Q → gold hadith pairs
-│   ├── metrics.py          # Hit@k, MRR, book-routing accuracy
-│   ├── run.py              # evaluate a method → results/
-│   └── report.py           # head-to-head table → results/REPORT.md
-│
-├── data/                  # Generated corpus + tree (gitignored)
-├── results/               # Generated eval outputs (gitignored)
-├── chroma_db/             # Auto-generated vector database (gitignored)
-├── ROADMAP.md             # Strategy: PageIndex + evaluation plan
-├── IMPLEMENTATION.md      # What was built, why, and how to run/test it
-├── COMMIT_GUIDE.md        # Step-by-step git commit guide
-├── Requirements.md        # Full dependency documentation
-└── README.md              # This file
-```
+1. **The hadith itself is the answer.** The program quotes the exact text with its reference and link.
+2. **Weak matches are refused.** If nothing is similar enough, it says "no good match".
+3. **AI-written answers are off.** In our check, the 1B model changed the meaning of a hadith. They can
+   be turned on with `GENERATE_ANSWERS=true` and a larger `LLM_MODEL`. The program then writes the
+   references and removes any citation number the AI invents.
 
----
+Known gap: questions about modern topics ("buying Bitcoin") still get an unrelated hadith. This tool
+does not give religious rulings.
 
-## Prerequisites
+## Run it
 
-| Requirement | Version | Notes                            |
-| ----------- | ------- | -------------------------------- |
-| Python      | 3.10+   | Tested on Python 3.10            |
-| Ollama      | Latest  | Local LLM runtime                |
-| Docker      | Latest  | For sunnah.com API (data source) |
-
-### Ollama Models
+You need [Python 3.10+](https://www.python.org) and [Ollama](https://ollama.com).
 
 ```bash
-ollama pull nomic-embed-text    # Embeddings (274 MB)
-ollama pull llama3.2:3b         # Reasoning + Routing agents (2.0 GB)
-ollama pull llama3.1:8b         # Judge + Final answer (4.9 GB)
-```
+ollama pull nomic-embed-text      # embeddings, 274 MB
+ollama pull llama3.2:1b           # language model, 1.3 GB
 
----
-
-## Setup
-
-### 1. Clone & Navigate
-
-```bash
-git clone <your-repo-url>
-cd hadith-rag
-```
-
-### 2. Virtual Environment
-
-```bash
-python -m venv venv
-
-# Windows (PowerShell)
-.\venv\Scripts\activate
-
-# macOS / Linux
-source venv/bin/activate
-```
-
-### 3. Install Dependencies
-
-```bash
+python -m venv .venv
+.venv\Scripts\activate            # macOS / Linux: source .venv/bin/activate
 pip install -r requirements.txt
+
+python -m seed.run --source lk    # download and clean the corpus
+python -m seed.build_tree         # build the table of contents
+python -m retriever.vector.ingest # embeddings (about an hour, once)
+
+python app.py                     # demo: http://127.0.0.1:8000
 ```
 
-### 4. Configure Environment
+Step-by-step help for the demo: `RUN_DEMO.md`. Command line version: `python search.py "What should I say when someone sneezes?"`
 
-Copy `.example.env` to `.env` and adjust if needed:
-
-```env
-CHROMA_DB_PATH=./chroma_db
-EMBEDDING_MODEL=nomic-embed-text:latest
-LLM_MODEL=llama3.1:8b
-SMALL_LLM_MODEL=llama3.2:3b
-N_RESULTS=3
-
-# Retrieval strategy: vector (default) | tree (PageIndex) | hybrid
-RETRIEVAL_MODE=vector
-```
-
-### 5. Prepare the data for your chosen mode
-
-**Vector mode (default)** — ingest embeddings into ChromaDB:
+## Evaluate
 
 ```bash
-python -m retriever.vector.ingest
+python -m eval.run --set test     # run every method on the test questions
+python -m eval.report --set test  # write results/test/REPORT.md
+python -m pytest                  # unit tests (pip install -r requirements-dev.txt)
 ```
 
-```
-Ingesting 100 hadiths into ChromaDB...
-  ...
-SUCCESS: 100 hadiths stored in ChromaDB
-```
+`eval/goldset_dev.jsonl` (10 questions) is for tuning only. `eval/goldset_test.jsonl` (40 questions)
+is for the final comparison. The answer key was drafted with AI help and **still needs to be checked
+by someone with hadith knowledge**.
 
-**Tree / hybrid mode (PageIndex)** — seed the clean corpus and build the tree (no embeddings needed):
-
-```bash
-python -m seed.run --source data     # → data/bukhari.hadiths.jsonl
-python -m seed.build_tree            # → data/bukhari.tree.json + books.json
-```
-
-> Use `--source api` instead of `--source data` (with the sunnah.com API running) to seed the
-> full Book/Chapter structure. See the **Building Blocks** section below for details.
-
-### 6. Run Agentic Search
-
-```bash
-python search.py
-```
-
----
-
-## Usage Examples
-
-### Hadith Query (Retrieves)
+## Layout
 
 ```
-Enter your question: What did the Prophet say about prayer?
-
-[Stage 1] Reasoning
-  → Intent: hadith_search
-  → Reformulated: hadiths about prayer salah importance and rulings
-
-[Stage 2] Routing
-  → Action: retrieve
-
-[Stage 3] Retrieval
-  → Found 3 hadiths (top score: 0.782)
-
-[Stage 4] Judge & Answer
---- LLM Answer ---
-Based on the retrieved hadiths, the Prophet (ﷺ) emphasized...
-
---- Referenced Hadiths ---
-[1] bukhari | Hadith #8 (score: 0.782)
-    ...
+seed/        download, clean, renumber, build the tree
+retriever/   keyword, vector, tree and hybrid search
+agents/      understand, route, judge and answer
+eval/        questions, metrics, report
+web/, app.py demo page
+paper/       draft paper and slides
+tests/       unit tests
 ```
 
-### Greeting (Direct Answer)
-
-```
-Enter your question: Hello!
-
-[Stage 1] Reasoning → Intent: greeting
-[Stage 2] Routing → Action: direct_answer
-[Stage 3] Direct Answer
-
-Assalamu alaikum! I'm here to help with Islamic hadith questions...
-```
-
-### Off-Topic (Direct Answer)
-
-```
-Enter your question: What is quantum physics?
-
-[Stage 1] Reasoning → Intent: off_topic
-[Stage 2] Routing → Action: direct_answer
-[Stage 3] Direct Answer
-
-I'm specialized in Islamic hadith knowledge...
-```
-
----
-
-## Model Strategy
-
-| Agent                    | Model              | Size   | Purpose              |
-| ------------------------ | ------------------ | ------ | -------------------- |
-| Reasoning (Stage 1)      | `llama3.2:3b`      | 2.0 GB | Fast query analysis  |
-| Routing (Stage 2)        | `llama3.2:3b`      | 2.0 GB | Fast classification  |
-| Judge + Answer (Stage 3) | `llama3.1:8b`      | 4.9 GB | Quality final answer |
-| Embeddings               | `nomic-embed-text` | 274 MB | Vector embeddings    |
-
----
-
-## Notes
-
-- `chroma_db/` is auto-generated — delete it and re-run ingest to rebuild
-- Ollama must be **running** before executing any script
-- The agentic pipeline makes 2–3 LLM calls per query (faster on GPU)
-- `data.py` contains 100 hadiths for testing — increase `HADITH_COUNT` in `.env` for more
-
----
-
-## Building Blocks — Clean Seeding, PageIndex Tree & Evaluation
-
-These are **modular, opt-in** additions (see `ROADMAP.md`). They sit alongside the
-existing vector pipeline — the default behavior is unchanged, and you can delete any
-of the `seed/`, `retriever/tree/`, or `eval/` folders and the original system still runs.
-
-### 1. Clean seed pipeline (Phase A)
-
-Turns raw, HTML-laden hadith text into a clean, structured corpus with a proper
-**slug / reference chain** (`slug`, `node_id`, `reference`, `narrator`, `url`, `grade`).
-
-```bash
-python -m seed.run                 # auto: sunnah.com API if reachable, else data.py
-python -m seed.run --source data   # force legacy data.py (fully offline)
-python -m seed.run --source api    # force the local sunnah.com API
-```
-
-Output → `data/bukhari.hadiths.jsonl` (one clean JSON hadith per line).
-
-### 2. PageIndex tree (Phase B)
-
-Builds the book → chapter tree (with cheap, LLM-free summaries) that reasoning-based
-retrieval walks.
-
-```bash
-python -m seed.build_tree
-```
-
-Output → `data/bukhari.tree.json` + `data/bukhari.books.json` (table of contents).
-
-### 3. Retrieval modes (Phase C + hybrid)
-
-Switch the retriever with one env var — no code changes:
-
-```env
-RETRIEVAL_MODE=vector   # legacy ChromaDB semantic search (default)
-RETRIEVAL_MODE=tree     # PageIndex-style vectorless reasoning over the tree
-RETRIEVAL_MODE=hybrid   # tree first, vector fallback to fill top-k
-```
-
-All three expose the same interface, so `search.py` and the judge agent are unchanged.
-
-### 4. Accuracy evaluation (Phase D)
-
-Measure retrieval quality with a gold set (inspired by
-[OpenDataBox/MemoryData](https://github.com/OpenDataBox/MemoryData)):
-
-```bash
-python -m eval.run --method vector      # run a method over eval/goldset.jsonl
-python -m eval.run --method tree        # (add --no-llm for the lexical fallback)
-python -m eval.report --write           # head-to-head table -> results/REPORT.md
-```
-
-Metrics: **Hit@1, Hit@3, MRR, book-routing accuracy, latency**.
-
----
-
-## License
-
-This project is for educational and research purposes.
+`data.py`, `fetch_data.py` and `IMPLEMENTATION.md` belong to the first version (100 hadiths).
+`ROADMAP.md` is the original plan.
