@@ -1,120 +1,94 @@
 """
-LLM wrapper — shared Ollama chat interface for all agents.
-Supports both streaming and non-streaming modes.
+Ollama chat wrappers shared by all agents.
+
+Temperature is 0 and the seed fixed, so runs are repeatable. JSON replies are cached
+on disk together with how long they originally took: re-running an evaluation is
+quick, and still reports the true cost of the LLM calls.
 """
 
+import hashlib
 import json
-import re
+import os
+import time
+from pathlib import Path
 
 import ollama
 
 from config import settings
 
+# OLLAMA_HOST=0.0.0.0 tells the *server* to listen everywhere; clients can't connect to it.
+client = ollama.Client(host=os.getenv("OLLAMA_HOST", "").replace("0.0.0.0", "127.0.0.1") or None)
 
-def chat_stream(
-    system_prompt: str,
-    user_message: str,
-    model: str = None,
-    print_output: bool = True,
-) -> str:
+# 6,144 tokens hold the table of contents (about 4,000) plus a question.
+OPTIONS = {"temperature": 0, "seed": 42, "num_ctx": 6144, "num_thread": settings.llm_threads}
+KEEP_ALIVE = "15m"  # then the model is unloaded and its memory is freed
+
+
+def _cache_file(model: str, messages: list, schema: dict) -> Path:
+    key = json.dumps([model, messages, schema, OPTIONS], sort_keys=True, ensure_ascii=False)
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:24]
+    return Path(settings.llm_cache_path) / f"{digest}.json"
+
+
+def chat_json(messages: list[dict], schema: dict, model: str = None) -> tuple[dict, float]:
     """
-    Call Ollama chat with streaming. Returns the full response text.
+    Ask for JSON matching `schema`. Returns (reply, seconds the model took).
 
-    Args:
-        system_prompt: system message for the LLM
-        user_message: user message
-        model: Ollama model name (defaults to settings.llm_model)
-        print_output: if True, print tokens as they stream
-    """
-    model = model or settings.llm_model
-
-    stream = ollama.chat(
-        model=model,
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_message},
-        ],
-        stream=True,
-    )
-
-    full_response = []
-    for chunk in stream:
-        token = chunk.message.content
-        full_response.append(token)
-        if print_output:
-            print(token, end="", flush=True)
-
-    if print_output:
-        print()  # newline after stream
-
-    return "".join(full_response)
-
-
-def chat(
-    system_prompt: str,
-    user_message: str,
-    model: str = None,
-) -> str:
-    """
-    Call Ollama chat without streaming. Returns the full response text.
-
-    Args:
-        system_prompt: system message for the LLM
-        user_message: user message
-        model: Ollama model name (defaults to settings.llm_model)
-    """
-    model = model or settings.llm_model
-
-    response = ollama.chat(
-        model=model,
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_message},
-        ],
-    )
-
-    return response.message.content
-
-
-def chat_json(
-    system_prompt: str,
-    user_message: str,
-    model: str = None,
-) -> dict:
-    """
-    Call Ollama chat and parse the response as JSON.
-    Falls back to extracting JSON from markdown code blocks if needed.
-
-    Args:
-        system_prompt: system message — should instruct JSON output
-        user_message: user message
-        model: Ollama model name (defaults to settings.small_llm_model)
+    The reply is {} if the model's output can't be parsed; callers must handle it.
     """
     model = model or settings.small_llm_model
+    path = _cache_file(model, messages, schema)
+    if path.exists():
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        return saved["reply"], saved["seconds"]
 
-    raw = chat(system_prompt, user_message, model=model)
-
-    # Try direct JSON parse
+    start = time.time()
+    response = client.chat(
+        model=model,
+        messages=messages,
+        format=schema,
+        options=OPTIONS | {"num_predict": 300},
+        keep_alive=KEEP_ALIVE,
+    )
+    seconds = round(time.time() - start, 2)
     try:
-        return json.loads(raw.strip())
-    except json.JSONDecodeError:
-        pass
+        reply = json.loads(response.message.content)
+    except (json.JSONDecodeError, TypeError):
+        reply = {}
+    if not isinstance(reply, dict):
+        reply = {}
 
-    # Try extracting from ```json ... ``` blocks
-    match = re.search(r"```(?:json)?\s*\n?(.*?)\n?\s*```", raw, re.DOTALL)
-    if match:
-        try:
-            return json.loads(match.group(1).strip())
-        except json.JSONDecodeError:
-            pass
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"reply": reply, "seconds": seconds}, ensure_ascii=False), encoding="utf-8")
+    return reply, seconds
 
-    # Try finding any { ... } block
-    match = re.search(r"\{[^{}]*\}", raw, re.DOTALL)
-    if match:
-        try:
-            return json.loads(match.group(0))
-        except json.JSONDecodeError:
-            pass
 
-    # Fallback — return raw text wrapped
-    return {"raw": raw, "error": "Could not parse JSON from LLM response"}
+def chat_stream(messages: list[dict], on_token, model: str = None) -> tuple[str, bool]:
+    """
+    Stream an answer through `on_token`. Returns (full text, came from cache).
+
+    A saved answer is sent in one piece, so a repeated demo question is instant.
+    """
+    model = model or settings.llm_model
+    path = _cache_file(model, messages, {"stream": True})
+    if path.exists():
+        text = json.loads(path.read_text(encoding="utf-8"))["reply"]
+        on_token(text)
+        return text, True
+
+    start, parts = time.time(), []
+    for chunk in client.chat(
+        model=model,
+        messages=messages,
+        stream=True,
+        options=OPTIONS | {"num_predict": 400},
+        keep_alive=KEEP_ALIVE,
+    ):
+        token = chunk.message.content or ""
+        parts.append(token)
+        on_token(token)
+    text = "".join(parts)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    saved = {"reply": text, "seconds": round(time.time() - start, 2)}
+    path.write_text(json.dumps(saved, ensure_ascii=False), encoding="utf-8")
+    return text, False
