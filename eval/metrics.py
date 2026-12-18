@@ -1,54 +1,45 @@
-"""
-eval.metrics — retrieval accuracy metrics.
+"""Retrieval metrics plus the statistics needed to compare methods honestly."""
 
-All functions take the retrieved hadith NUMBERS (in rank order) and the set of
-gold NUMBERS, so they are independent of the retriever internals.
-"""
+import random
 
-
-def hit_at_k(retrieved_numbers: list[int], gold_numbers: list[int], k: int) -> int:
-    """1 if any gold number appears in the top-k, else 0."""
-    gold = set(gold_numbers)
-    return int(any(n in gold for n in retrieved_numbers[:k]))
+CUTOFFS = (1, 3, 5, 10)
+RESAMPLES = 10_000
 
 
-def reciprocal_rank(retrieved_numbers: list[int], gold_numbers: list[int]) -> float:
-    """1/rank of the first gold hit (0 if none)."""
-    gold = set(gold_numbers)
-    for i, n in enumerate(retrieved_numbers, 1):
-        if n in gold:
-            return 1.0 / i
-    return 0.0
+def first_hit_rank(retrieved: list[int], gold: list[int]) -> int | None:
+    """Rank (from 1) of the first correct hadith, or None."""
+    correct = set(gold)
+    return next((i for i, n in enumerate(retrieved, 1) if n in correct), None)
 
 
-def aggregate(per_query: list[dict], k: int = 3) -> dict:
+def hit_at(rank: int | None, k: int) -> int:
+    return int(rank is not None and rank <= k)
+
+
+def reciprocal_rank(rank: int | None) -> float:
+    return 1 / rank if rank else 0.0
+
+
+def mean(values: list[float]) -> float:
+    return sum(values) / len(values) if values else 0.0
+
+
+def bootstrap_ci(values: list[float], seed: int = 0) -> tuple[float, float]:
+    """95% confidence interval of the mean, by resampling the questions."""
+    rng = random.Random(seed)
+    means = sorted(mean(rng.choices(values, k=len(values))) for _ in range(RESAMPLES))
+    return means[int(0.025 * RESAMPLES)], means[int(0.975 * RESAMPLES) - 1]
+
+
+def permutation_p(a: list[float], b: list[float], seed: int = 0) -> float:
     """
-    Aggregate per-query records into headline metrics.
-
-    Each record needs: retrieved_numbers (list[int]), gold_numbers (list[int]),
-    and optionally book_correct (bool|None) and latency_s (float).
+    Two-sided paired permutation test on the same questions. Small p = the gap
+    between the methods is unlikely to be luck.
     """
-    n = len(per_query) or 1
-
-    hits = sum(hit_at_k(r["retrieved_numbers"], r["gold_numbers"], k) for r in per_query)
-    hit1 = sum(hit_at_k(r["retrieved_numbers"], r["gold_numbers"], 1) for r in per_query)
-    mrr = sum(reciprocal_rank(r["retrieved_numbers"], r["gold_numbers"]) for r in per_query)
-
-    book_judged = [r for r in per_query if r.get("book_correct") is not None]
-    book_acc = (
-        sum(1 for r in book_judged if r["book_correct"]) / len(book_judged)
-        if book_judged
-        else None
+    diffs = [x - y for x, y in zip(a, b)]
+    observed, rng = abs(sum(diffs)), random.Random(seed)
+    extreme = sum(
+        abs(sum(d if rng.random() < 0.5 else -d for d in diffs)) >= observed - 1e-12
+        for _ in range(RESAMPLES)
     )
-
-    latencies = [r.get("latency_s") for r in per_query if r.get("latency_s") is not None]
-    avg_latency = sum(latencies) / len(latencies) if latencies else None
-
-    return {
-        "queries": len(per_query),
-        f"hit@{k}": round(hits / n, 4),
-        "hit@1": round(hit1 / n, 4),
-        "mrr": round(mrr / n, 4),
-        "book_accuracy": round(book_acc, 4) if book_acc is not None else None,
-        "avg_latency_s": round(avg_latency, 3) if avg_latency is not None else None,
-    }
+    return (extreme + 1) / (RESAMPLES + 1)
