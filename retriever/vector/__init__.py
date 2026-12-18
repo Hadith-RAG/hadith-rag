@@ -1,1 +1,1 @@
-"""retriever.vector — ChromaDB vector retriever."""
+"""Vector search over local Ollama embeddings."""

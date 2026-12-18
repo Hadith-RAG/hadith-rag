@@ -7,7 +7,6 @@ This replaces the old is_greeting() + SIMILARITY_THRESHOLD logic.
 Uses the small model (llama3.2:3b) for speed.
 """
 
-from config import settings
 from hadith.llm import chat_json
 
 ROUTER_SYSTEM_PROMPT = """\
@@ -31,6 +30,16 @@ If the reasoning intent is "general_islamic", use your judgment — choose "retr
 """
 
 
+SCHEMA = {
+    "type": "object",
+    "properties": {
+        "action": {"enum": ["retrieve", "direct_answer"]},
+        "reason": {"type": "string"},
+    },
+    "required": ["action", "reason"],
+}
+
+
 def route(query: str, reasoning: dict) -> dict:
     """
     Decide whether to retrieve hadiths or answer directly.
@@ -50,11 +59,11 @@ def route(query: str, reasoning: dict) -> dict:
         f"- Key terms: {', '.join(reasoning.get('key_terms', []))}"
     )
 
-    result = chat_json(
-        system_prompt=ROUTER_SYSTEM_PROMPT,
-        user_message=user_message,
-        model=settings.small_llm_model,
-    )
+    messages = [
+        {"role": "system", "content": ROUTER_SYSTEM_PROMPT},
+        {"role": "user", "content": user_message},
+    ]
+    result, _ = chat_json(messages, SCHEMA)
 
     action = result.get("action", "retrieve")
 

@@ -9,7 +9,6 @@ Takes the raw user query and produces a structured understanding:
 Uses the small model (llama3.2:3b) for speed.
 """
 
-from config import settings
 from hadith.llm import chat_json
 
 REASONING_SYSTEM_PROMPT = """\
@@ -42,6 +41,17 @@ Examples:
 """
 
 
+SCHEMA = {
+    "type": "object",
+    "properties": {
+        "reformulated_query": {"type": "string"},
+        "intent": {"enum": ["hadith_search", "general_islamic", "greeting", "off_topic"]},
+        "key_terms": {"type": "array", "items": {"type": "string"}, "maxItems": 8},
+    },
+    "required": ["reformulated_query", "intent", "key_terms"],
+}
+
+
 def reason(query: str) -> dict:
     """
     Analyze the user query and return structured reasoning.
@@ -52,15 +62,15 @@ def reason(query: str) -> dict:
     Returns:
         dict with keys: reformulated_query, intent, key_terms
     """
-    result = chat_json(
-        system_prompt=REASONING_SYSTEM_PROMPT,
-        user_message=query,
-        model=settings.small_llm_model,
-    )
+    messages = [
+        {"role": "system", "content": REASONING_SYSTEM_PROMPT},
+        {"role": "user", "content": query},
+    ]
+    result, _ = chat_json(messages, SCHEMA)
 
     # Ensure required keys exist with safe defaults
     return {
-        "reformulated_query": result.get("reformulated_query", query),
+        "reformulated_query": result.get("reformulated_query") or query,
         "intent": result.get("intent", "hadith_search"),
         "key_terms": result.get("key_terms", []),
     }

@@ -1,4 +1,4 @@
-chromadb
+numpy
 ollama
 python-dotenv
 requests

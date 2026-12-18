@@ -1,66 +1,44 @@
 """
-Vector ingest — embed hadiths from data.py and store in ChromaDB.
+Embed every hadith (with its book and chapter title) into data/vectors.npy.
 
-Replaces the old store.py.
-
-Usage:
     python -m retriever.vector.ingest
+
+Progress is saved every few batches, so an interrupted run continues.
 """
 
-import sys
+import time
 from pathlib import Path
 
-import chromadb
-import ollama
-
-# Ensure project root is on sys.path
-PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
-sys.path.insert(0, str(PROJECT_ROOT))
+import numpy as np
 
 from config import settings
-from data import hadiths
+from retriever.corpus import Corpus
+from retriever.vector.embed import DOCUMENT, embed
+
+BATCH = 16
+MAX_CHARS = 6000  # stay inside the model's 2,048-token window
 
 
-def get_embedding(text: str) -> list[float]:
-    """Generate an embedding vector for the given text."""
-    response = ollama.embeddings(model=settings.embedding_model, prompt=text)
-    return response["embedding"]
+def vectors_path() -> Path:
+    return Path(settings.hadiths_path).parent / "vectors.npy"
 
 
-def ingest():
-    """Embed all hadiths and store them in ChromaDB."""
-    client = chromadb.PersistentClient(path=settings.chroma_db_path)
+def ingest() -> None:
+    docs = [d[:MAX_CHARS] for d in Corpus().documents(context=True)]
+    path = vectors_path()
+    partial = path.with_suffix(".partial.npy")
+    done = np.load(partial) if partial.exists() else np.zeros((0, 0), np.float32)
+    chunks, n, start = ([done] if len(done) else []), len(done), time.time()
 
-    # Delete old collection if it exists (needed when changing distance metric)
-    try:
-        client.delete_collection("hadith_collection")
-        print("Old collection deleted — recreating with cosine distance...")
-    except Exception:
-        pass
-
-    # Create collection with cosine distance metric
-    collection = client.get_or_create_collection(
-        "hadith_collection", metadata={"hnsw:space": "cosine"}
-    )
-
-    print(f"Ingesting {len(hadiths)} hadiths into ChromaDB...")
-
-    for i, hadith in enumerate(hadiths, 1):
-        embedding = get_embedding(hadith["text"])
-
-        collection.add(
-            ids=[hadith["id"]],
-            documents=[hadith["text"]],
-            embeddings=[embedding],
-            metadatas=[{"book": hadith["book"], "number": hadith["number"]}],
-        )
-
-        if i % 10 == 0 or i == len(hadiths):
-            print(f"  [{i}/{len(hadiths)}] embedded")
-
-    print(
-        f"\nSUCCESS: {len(hadiths)} hadiths stored in ChromaDB at {settings.chroma_db_path}"
-    )
+    while n < len(docs):
+        chunks.append(embed(docs[n : n + BATCH], DOCUMENT))
+        n += len(chunks[-1])
+        if (n // BATCH) % 20 == 0 or n == len(docs):
+            chunks = [np.vstack(chunks)]
+            np.save(partial, chunks[0])
+            print(f"  {n}/{len(docs)}  {time.time() - start:.0f}s", flush=True)
+    partial.replace(path)
+    print(f"SUCCESS: {n} vectors -> {path}")
 
 
 if __name__ == "__main__":

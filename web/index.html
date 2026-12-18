@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HadithRAG: comparing search methods</title>
+<style>
+:root{--bg:#f6f7f5;--card:#fff;--ink:#1d2622;--muted:#5d6b64;--line:#dde3df;--accent:#0f6b4f;--soft:#e6f1ec;--bad:#a33a2a}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "Segoe UI",system-ui,sans-serif}
+main,header{max-width:1320px;margin:0 auto;padding:0 24px}
+header{padding-top:28px}
+h1{font-size:26px;margin:0}
+header p{margin:4px 0 0;color:var(--muted)}
+nav{display:flex;gap:4px;margin-top:18px;border-bottom:1px solid var(--line)}
+nav button{background:none;border:0;border-bottom:3px solid transparent;padding:8px 14px;font:inherit;color:var(--muted);cursor:pointer}
+nav button[aria-selected=true]{color:var(--accent);border-color:var(--accent);font-weight:600}
+form{display:flex;gap:10px;margin:22px 0 12px}
+input{flex:1;min-width:0;padding:12px 14px;font:inherit;border:1px solid #b9c4be;border-radius:8px;background:#fff}
+button.go{padding:12px 22px;font:inherit;font-weight:600;color:#fff;background:var(--accent);border:0;border-radius:8px;cursor:pointer}
+button:disabled{opacity:.55;cursor:default}
+:focus-visible{outline:3px solid #79b8a0;outline-offset:2px}
+.chips{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:22px}
+.chips button{font:inherit;font-size:14px;padding:5px 12px;border:1px solid var(--line);border-radius:99px;background:#fff;cursor:pointer}
+.chips button:hover{border-color:var(--accent)}
+h2{font-size:17px;margin:0 0 10px}
+.panel{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:18px 20px;margin-bottom:18px}
+.path{display:grid;grid-template-columns:repeat(3,1fr);gap:24px}
+.path h3{font-size:14px;margin:0 0 6px;color:var(--muted);font-weight:600}
+.path ul{margin:0;padding-left:18px}
+.cols{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px;margin-bottom:18px}
+.col{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px}
+.col header{padding:0;margin-bottom:10px}
+.col small,.meta{color:var(--muted);font-size:13px}
+article{border-top:1px solid var(--line);padding:12px 0}
+article a{color:var(--accent);font-weight:600}
+article p{margin:6px 0 0;font-size:14.5px;overflow-wrap:anywhere}
+.mark{float:right;font-size:13px;font-weight:600}
+.yes{color:var(--accent)}.no{color:var(--bad)}
+details summary{cursor:pointer;font-size:13px;color:var(--accent)}
+#ans p{margin:0}
+blockquote{margin:0 0 10px;padding-left:14px;border-left:3px solid var(--accent);max-width:85ch;max-height:260px;overflow:auto;white-space:pre-line}
+#ans a{color:var(--accent);font-weight:600}
+table{border-collapse:collapse;margin:8px 0 20px;font-size:15px}
+th,td{border-bottom:1px solid var(--line);padding:7px 14px 7px 0;text-align:left;font-variant-numeric:tabular-nums}
+.scroll{overflow-x:auto}
+[hidden]{display:none!important}
+@media(max-width:1000px){.cols{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:640px){.cols,.path{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<header>
+  <h1>HadithRAG</h1>
+  <p id="stats">Does Sahih al-Bukhari's own book and chapter structure help a computer find the right hadith?</p>
+  <nav role="tablist">
+    <button role="tab" aria-selected="true" data-tab="demo">Compare methods</button>
+    <button role="tab" aria-selected="false" data-tab="results">Test results</button>
+  </nav>
+</header>
+<main>
+  <section id="demo">
+    <form id="form">
+      <input id="q" aria-label="Question" placeholder="Ask a question about Sahih al-Bukhari" maxlength="300" required>
+      <button class="go" id="go">Search</button>
+    </form>
+    <div class="chips" id="chips"></div>
+    <div id="out" hidden>
+      <div class="panel"><h2>Closest hadith</h2><div id="ans"></div></div>
+      <div class="cols" id="cols"></div>
+      <div class="panel"><h2>How the AI walked through the book (tree search)</h2><div id="path" class="meta"></div></div>
+    </div>
+  </section>
+  <section id="results" hidden><div class="panel scroll" id="report"></div></section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const el = (tag, text, cls) => { const e = document.createElement(tag); if (text != null) e.textContent = text; if (cls) e.className = cls; return e; };
+const METHODS = {
+  keyword: ["Keyword", "Matches words (BM25)"],
+  vector: ["Vector", "Matches meaning (embeddings)"],
+  tree: ["Tree", "AI picks the books first"],
+  hybrid: ["Hybrid", "Combines all three"],
+};
+const EXAMPLES = [
+  "What should be said to someone who sneezes?",
+  "What makes a man truly powerful?",
+  "Can a customer change his mind after agreeing to a purchase?",
+  "Did the Prophet help with housework?",
+  "What did the Prophet say about buying Bitcoin?",
+];
+let run = 0, known = new Set();
+
+for (const q of EXAMPLES) {
+  const b = el("button", q); b.type = "button";
+  b.onclick = () => { $("q").value = q; start(q); };
+  $("chips").append(b);
+}
+
+function card(r) {
+  const a = el("article");
+  if (r.correct !== null) a.append(el("span", r.correct ? "✓ correct" : "✗ not in answer key", "mark " + (r.correct ? "yes" : "no")));
+  const link = el("a", r.reference.replace("Sahih al-", "")); link.href = r.url; link.target = "_blank"; link.rel = "noopener";
+  a.append(link, el("div", r.book + (r.chapter ? " › " + r.chapter : ""), "meta"));
+  const limit = 230;
+  a.append(el("p", (r.narrator ? "Narrated " + r.narrator + ": " : "") + r.text.slice(0, limit) + (r.text.length > limit ? "…" : "")));
+  if (r.text.length > limit) { const d = el("details"); d.append(el("summary", "Full text"), el("p", r.text)); a.append(d); }
+  return a;
+}
+
+function showPath(trace) {
+  const box = $("path"); box.replaceChildren(); box.className = "path";
+  const list = (title, items) => { const d = el("div"); d.append(el("h3", title)); const ul = el("ul"); items.forEach(t => ul.append(el("li", t))); d.append(ul); return d; };
+  box.append(list("1. Topic the AI understood", [trace.topic || "(none)"]),
+             list("2. Books it chose from 97", trace.books.map(b => b.number + ". " + b.title)),
+             list("3. Where it then searched", [`${trace.candidates.toLocaleString()} hadiths instead of 7,345`]));
+}
+
+async function get(path) {
+  const res = await fetch(path); const data = await res.json();
+  if (!res.ok) throw new Error(data.error || res.status);
+  return data;
+}
+
+async function start(q) {
+  const id = ++run; const query = encodeURIComponent(q);
+  $("out").hidden = false; $("go").disabled = true;
+  $("path").className = "meta"; $("path").textContent = "";
+  $("ans").replaceChildren(el("p", "Waiting for the search results…", "meta"));
+  $("cols").replaceChildren(); const cols = {};
+  for (const [m, [name, how]] of Object.entries(METHODS)) {
+    const c = el("div", null, "col"); const h = el("header"); h.append(el("h2", name), el("small", how));
+    const body = el("div", "Searching…", "meta"); c.append(h, body); $("cols").append(c); cols[m] = [h, body];
+  }
+  try {
+    const runMethod = async m => {
+      const [h, body] = cols[m];
+      const d = await get(`/api/search?method=${m}&q=${query}`); if (id !== run) return;
+      const time = d.saved_from ? `saved run, originally ${d.saved_from.toFixed(0)} s` : `${d.seconds.toFixed(2)} s`;
+      h.append(el("div", time, "meta"));
+      body.className = ""; body.replaceChildren(...(d.results.length ? d.results.map(card) : [el("p", "No match.")]));
+      if (m === "tree") showPath(d.trace);
+      if (m === "vector") showBest(d);
+    };
+    const withTree = async () => {
+      $("path").textContent = "The AI is reading the table of contents…";
+      cols.tree[1].textContent = cols.hybrid[1].textContent = "Waiting for the AI…";
+      await runMethod("tree"); await runMethod("hybrid");
+    };
+    await runMethod("keyword"); await runMethod("vector");
+    if (known.has(q.toLowerCase())) await withTree();
+    else {
+      // New question: AI navigation is slow on a laptop, so it only runs when asked for.
+      for (const m of ["tree", "hybrid"]) cols[m][1].textContent = "Needs the AI navigation step, below.";
+      const b = el("button", "Run AI navigation (10 seconds to 2 minutes)", "go"); b.type = "button";
+      b.onclick = () => withTree().catch(e => { $("path").textContent = "Something went wrong: " + e.message; });
+      $("path").replaceChildren(b);
+    }
+  } catch (e) { if (id === run) $("ans").replaceChildren(el("p", "Something went wrong: " + e.message, "no")); }
+  finally { if (id === run) $("go").disabled = false; }
+}
+
+function showBest(d) {
+  const r = d.results[0], box = $("ans");
+  if (d.weak) return box.replaceChildren(el("p", "No good match. The closest hadith is too different from the question, so nothing is suggested."));
+  const link = el("a", r.reference); link.href = r.url; link.target = "_blank"; link.rel = "noopener";
+  const quote = el("blockquote", (r.narrator ? "Narrated " + r.narrator + ": " : "") + r.text);
+  box.replaceChildren(quote, link, el("div", "Exact text from the collection, not written by AI. The closest match is not always the right one, and this tool does not give religious rulings.", "meta"));
+}
+
+$("form").onsubmit = e => { e.preventDefault(); start($("q").value.trim()); };
+for (const b of document.querySelectorAll("nav button")) b.onclick = () => {
+  for (const o of document.querySelectorAll("nav button")) { o.setAttribute("aria-selected", o === b); $(o.dataset.tab).hidden = o !== b; }
+};
+
+// Minimal renderer for our own REPORT.md: headings, tables, lists, paragraphs.
+get("/api/report").then(d => {
+  known = new Set(d.known);
+  const linked = new URLSearchParams(location.search).get("q");  // e.g. /?q=What+are+the+major+sins%3F
+  if (linked) { $("q").value = linked; start(linked); }
+  $("stats").textContent = `${d.hadiths.toLocaleString()} hadiths, ${d.books} books, ${d.chapters.toLocaleString()} chapters of Sahih al-Bukhari. Everything runs on this laptop (${d.model}).`;
+  const box = $("report"); if (!d.report) { box.textContent = "No test results yet."; return; }
+  for (const block of d.report.replaceAll("`", "").trim().split("\n\n")) {
+    const lines = block.split("\n");
+    if (block.startsWith("#")) box.append(el("h2", block.replace(/^#+ /, "")));
+    else if (block.startsWith("|")) {
+      const t = el("table"); lines.filter((_, i) => i !== 1).forEach((l, i) => { const tr = el("tr"); l.split("|").slice(1, -1).forEach(c => tr.append(el(i ? "td" : "th", c.trim()))); t.append(tr); }); box.append(t);
+    } else if (block.startsWith("- ")) { const ul = el("ul"); lines.forEach(l => ul.append(el("li", l.slice(2)))); box.append(ul); }
+    else box.append(el("p", block));
+  }
+});
+</script>
+</body>
+</html>

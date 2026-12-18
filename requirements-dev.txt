@@ -1,0 +1,5 @@
+-r requirements.txt
+pytest
+python-docx
+python-pptx
+matplotlib

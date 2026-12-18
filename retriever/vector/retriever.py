@@ -1,52 +1,32 @@
-"""
-VectorRetriever — ChromaDB-based semantic search.
-"""
+"""Vector search: exact cosine similarity over all hadith embeddings."""
 
-import chromadb
-import ollama
+import numpy as np
 
-from config import settings
-from hadith.models import HadithRecord, HadithResult
+from hadith.models import HadithResult
+from retriever.corpus import Corpus
+from retriever.vector.embed import QUERY, embed
+from retriever.vector.ingest import vectors_path
 
 
 class VectorRetriever:
-    """Retrieve hadiths using ChromaDB cosine similarity search."""
+    def __init__(self, corpus: Corpus):
+        self.corpus = corpus
+        path = vectors_path()
+        if not path.exists():
+            raise FileNotFoundError(f"{path} not found. Run: python -m retriever.vector.ingest")
+        self.vectors = np.load(path)
+        if len(self.vectors) != len(corpus.hadiths):
+            raise ValueError(f"{path} does not match the corpus. Delete it and re-run ingest.")
+        self._last = ("", None)  # the same question is embedded once, not per method
 
-    def __init__(self):
-        self.client = chromadb.PersistentClient(path=settings.chroma_db_path)
-        self.collection = self.client.get_collection("hadith_collection")
+    def similarities(self, query: str) -> np.ndarray:
+        if self._last[0] != query:
+            self._last = (query, self.vectors @ embed([query], QUERY)[0])
+        return self._last[1]
 
-    def retrieve(self, query: str, top_k: int = None) -> list[HadithResult]:
-        """Embed the query and find the top_k most similar hadiths."""
-        top_k = top_k or settings.n_results
-
-        # Embed the query
-        response = ollama.embeddings(model=settings.embedding_model, prompt=query)
-        query_embedding = response["embedding"]
-
-        # Search ChromaDB
-        results = self.collection.query(
-            query_embeddings=[query_embedding],
-            n_results=top_k,
-            include=["documents", "metadatas", "distances"],
-        )
-
-        # Build HadithResult list
-        hadith_results = []
-        for doc, meta, distance in zip(
-            results["documents"][0],
-            results["metadatas"][0],
-            results["distances"][0],
-        ):
-            similarity = 1.0 - distance  # cosine distance → similarity
-
-            record = HadithRecord(
-                id=f"{meta.get('book', 'unknown')}_{meta.get('number', '0')}",
-                text=doc,
-                book=meta.get("book", "unknown"),
-                number=str(meta.get("number", "")),
-            )
-
-            hadith_results.append(HadithResult(record=record, score=similarity))
-
-        return hadith_results
+    def retrieve(self, query: str, top_k: int, only: np.ndarray = None) -> list[HadithResult]:
+        """`only` restricts the search to these corpus positions."""
+        sims = self.similarities(query)
+        pool = np.arange(len(sims)) if only is None else only
+        best = pool[np.argsort(-sims[pool], kind="stable")[:top_k]]
+        return [HadithResult(self.corpus.hadiths[i].to_record(), float(sims[i])) for i in best]
