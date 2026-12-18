@@ -1,55 +1,56 @@
 """
-retriever.factory — pick a retriever by settings.retrieval_mode.
+Build any retriever by name. All share .retrieve(query, top_k) -> [HadithResult].
 
-Building block switch:
-    RETRIEVAL_MODE=vector  -> VectorRetriever   (legacy default, unchanged)
-    RETRIEVAL_MODE=tree    -> TreeRetriever      (PageIndex, vectorless)
-    RETRIEVAL_MODE=hybrid  -> HybridRetriever    (tree first, vector fallback)
+    keyword   BM25                       vector   embedding similarity
+    tree      LLM reads the table of contents and picks books (PageIndex style),
+              then the same vector ranking is applied inside those books only
+    hybrid    keyword + vector + tree, merged by rank
 
-Every retriever exposes the same .retrieve(query, top_k) -> list[HadithResult],
-so agents/judge.py and search.py don't care which one is active.
+"keyword-text" indexes the hadith text alone. The others also index the book title,
+chapter title and narrator.
 """
 
 from config import settings
 from hadith.models import HadithResult
+from retriever.corpus import Corpus
 
-
-def get_retriever(mode: str = None):
-    mode = (mode or settings.retrieval_mode).lower()
-
-    if mode == "tree":
-        from retriever.tree import TreeRetriever
-        return TreeRetriever()
-    if mode == "hybrid":
-        return HybridRetriever()
-    # default / "vector"
-    from retriever.vector.retriever import VectorRetriever
-    return VectorRetriever()
+METHODS = ["keyword-text", "keyword", "vector", "tree", "hybrid"]
 
 
 class HybridRetriever:
-    """
-    Try tree retrieval first; if it returns nothing (or too few), top up with
-    vector results. Deduplicates by hadith id. Fully optional building block.
-    """
+    """Reciprocal Rank Fusion: score = sum of 1 / (60 + rank) over the methods."""
 
-    def __init__(self):
-        from retriever.tree import TreeRetriever
+    RRF_K = 60
+    POOL = 50
+
+    def __init__(self, retrievers: list):
+        self.retrievers = retrievers
+        self.last_trace: dict = {}
+
+    def retrieve(self, query: str, top_k: int) -> list[HadithResult]:
+        scores, records = {}, {}
+        for retriever in self.retrievers:
+            for rank, r in enumerate(retriever.retrieve(query, self.POOL), 1):
+                records[r.record.id] = r.record
+                scores[r.record.id] = scores.get(r.record.id, 0.0) + 1 / (self.RRF_K + rank)
+            self.last_trace = getattr(retriever, "last_trace", self.last_trace)
+        best = sorted(scores, key=scores.get, reverse=True)[:top_k]
+        return [HadithResult(records[i], scores[i]) for i in best]
+
+
+def get_retriever(mode: str = None, corpus: Corpus = None):
+    mode = (mode or settings.retrieval_mode).lower()
+    if mode not in METHODS:
+        raise ValueError(f"unknown RETRIEVAL_MODE '{mode}'. Choose from: {', '.join(METHODS)}")
+    corpus = corpus or Corpus()
+
+    if mode.startswith("keyword"):
+        from retriever.keyword import KeywordRetriever
+        return KeywordRetriever(corpus, context=mode == "keyword")
+    if mode.startswith("vector"):
         from retriever.vector.retriever import VectorRetriever
-
-        self.tree = TreeRetriever()
-        self.vector = VectorRetriever()
-
-    def retrieve(self, query: str, top_k: int = None) -> list[HadithResult]:
-        top_k = top_k or settings.n_results
-        results = self.tree.retrieve(query, top_k=top_k)
-
-        if len(results) < top_k:
-            seen = {r.record.id for r in results}
-            for r in self.vector.retrieve(query, top_k=top_k):
-                if r.record.id not in seen:
-                    results.append(r)
-                    seen.add(r.record.id)
-                if len(results) >= top_k:
-                    break
-        return results[:top_k]
+        return VectorRetriever(corpus)
+    if mode == "tree":
+        from retriever.tree import TreeRetriever
+        return TreeRetriever(corpus, get_retriever("vector", corpus))
+    return HybridRetriever([get_retriever(m, corpus) for m in ("keyword", "vector", "tree")])

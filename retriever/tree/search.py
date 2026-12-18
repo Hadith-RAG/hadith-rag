@@ -1,179 +1,80 @@
 """
-retriever.tree.search — reasoning-based tree traversal (PageIndex style).
+Tree retrieval: an LLM reads Bukhari's table of contents and decides WHERE to look
+(the idea behind PageIndex). Ranking inside the chosen books is the same vector
+ranking as the plain vector method, so comparing the two isolates one thing:
+does navigating the structure help?
 
-Flow (vectorless):
-    query
-      -> LLM picks relevant BOOK node(s) from their titles+summaries
-      -> LLM picks relevant CHAPTER node(s) within those books
-      -> fetch the hadiths in the selected chapters' ranges (candidates)
-      -> lightweight lexical scoring to order candidates -> top_k
+The table of contents lists each book with its first chapter titles as a short
+summary. It is the fixed start of every prompt, so Ollama reads it once and
+reuses it for later questions. Only one short LLM call is needed per question.
 
-Returns list[HadithResult] — the SAME type the vector retriever returns, so
-agents/judge.py consumes it unchanged (drop-in building block).
-
-If the LLM is unavailable or returns nothing usable, a keyword fallback keeps
-retrieval working, so the system degrades gracefully.
+If the LLM gives no usable book, the whole corpus is searched and the trace says so.
 """
 
-import re
+import numpy as np
 
 from config import settings
 from hadith.llm import chat_json
-from hadith.models import HadithRecord, HadithResult, Hadith, TreeNode
-from retriever.tree.corpus import Corpus
+from hadith.models import HadithResult
+from retriever.corpus import Corpus
 
-_WORD_RE = re.compile(r"[a-z']+")
+SUMMARY_CHAPTERS = 3
+SUMMARY_CHARS = 45
 
-BOOK_SELECT_PROMPT = """\
-You are the navigation step of a reasoning-based retrieval system for Sahih al-Bukhari.
-Given a user question and a numbered list of BOOKS (each with a short summary),
-choose the books MOST LIKELY to logically contain the answer.
+SYSTEM_PROMPT = """\
+You are a librarian for the hadith collection Sahih al-Bukhari. \
+You know which of its books covers which topic.
 
-Respond with valid JSON only:
-{"book_ids": ["b01", "b08"]}
+BOOKS:
+{books}"""
 
-Pick relevance, not surface word-overlap. Choose at most %(max)d books. If nothing
-fits, return {"book_ids": []}.
-"""
-
-CHAPTER_SELECT_PROMPT = """\
-You are the navigation step of a reasoning-based retrieval system for Sahih al-Bukhari.
-Given a user question and a numbered list of CHAPTERS from the shortlisted books,
-choose the chapters MOST LIKELY to contain the answer.
-
-Respond with valid JSON only:
-{"chapter_ids": ["b08-c01", "b08-c03"]}
-
-Choose at most %(max)d chapters. If nothing fits, return {"chapter_ids": []}.
-"""
+QUESTION_PROMPT = """\
+Question: {query}
+First name the topic in a few words. Then list the {n} books whose subject is closest \
+to that topic, best first."""
 
 
 class TreeRetriever:
-    """Vectorless retriever that reasons over the book/chapter tree."""
-
-    def __init__(self, corpus: Corpus = None, use_llm: bool = True):
-        self.corpus = corpus or Corpus()
-        self.use_llm = use_llm
-        # Expose the last traversal for eval/traceability.
+    def __init__(self, corpus: Corpus, ranker):
+        self.corpus = corpus
+        self.ranker = ranker
+        self.by_title = {b.title: b for b in corpus.books}
+        self.positions = {
+            b.book_number: np.array(
+                [corpus.position[hid] for cid in b.children for hid in corpus.chapters[cid].hadith_ids]
+            )
+            for b in corpus.books
+        }
+        self.system = SYSTEM_PROMPT.format(books="\n".join(self._entry(b) for b in corpus.books))
+        n = min(settings.tree_max_books, len(corpus.books))
+        # The model can only answer with real book titles.
+        self.schema = {
+            "type": "object",
+            "properties": {
+                "topic": {"type": "string", "maxLength": 80},
+                "books": {"type": "array", "items": {"enum": list(self.by_title)}, "minItems": n, "maxItems": n},
+            },
+            "required": ["topic", "books"],
+        }
         self.last_trace: dict = {}
 
-    # ── public API (mirrors VectorRetriever.retrieve) ───────────────────────
-    def retrieve(self, query: str, top_k: int = None) -> list[HadithResult]:
-        top_k = top_k or settings.n_results
+    def _entry(self, book) -> str:
+        chapters = [self.corpus.chapters[c].title[:SUMMARY_CHARS] for c in book.children[:SUMMARY_CHAPTERS]]
+        return f"- {book.title}: {'; '.join(chapters)}"
 
-        books = self._select_books(query)
-        chapters = self._select_chapters(query, books)
-        candidates = self._collect_candidates(chapters, books)
+    def retrieve(self, query: str, top_k: int) -> list[HadithResult]:
+        prompt = QUESTION_PROMPT.format(query=query, n=self.schema["properties"]["books"]["maxItems"])
+        messages = [{"role": "system", "content": self.system}, {"role": "user", "content": prompt}]
+        reply, seconds = chat_json(messages, self.schema)
 
-        scored = self._score(query, candidates)
-        results = [
-            HadithResult(record=self._to_record(h), score=s)
-            for h, s in scored[:top_k]
-        ]
-
+        books = [self.by_title[t] for t in dict.fromkeys(reply.get("books", [])) if t in self.by_title]
+        pool = np.concatenate([self.positions[b.book_number] for b in books]) if books else None
+        results = self.ranker.retrieve(query, top_k, only=pool)
         self.last_trace = {
-            "books": [b.node_id for b in books],
-            "chapters": [c.node_id for c in chapters],
-            "candidates": len(candidates),
-            "returned": [r.record.id for r in results],
+            "topic": reply.get("topic", ""),
+            "books": [{"number": b.book_number, "title": b.title} for b in books],
+            "candidates": len(pool) if books else len(self.corpus.hadiths),
+            "fallback": not books,
+            "llm_seconds": seconds,
         }
         return results
-
-    # ── step 1: pick books ──────────────────────────────────────────────────
-    def _select_books(self, query: str) -> list[TreeNode]:
-        all_books = self.corpus.books
-        if len(all_books) <= 1:
-            return all_books  # single-book corpus — nothing to choose
-
-        if self.use_llm:
-            listing = "\n".join(
-                f"{b.node_id}: {b.title} — {b.summary}" for b in all_books
-            )
-            out = chat_json(
-                system_prompt=BOOK_SELECT_PROMPT % {"max": settings.tree_max_books},
-                user_message=f"Question: {query}\n\nBOOKS:\n{listing}",
-                model=settings.small_llm_model,
-            )
-            ids = out.get("book_ids") or []
-            picked = [b for b in all_books if b.node_id in ids]
-            if picked:
-                return picked[: settings.tree_max_books]
-
-        # fallback: lexical overlap on titles+summaries
-        return self._lexical_top(query, all_books, settings.tree_max_books) or all_books
-
-    # ── step 2: pick chapters within the chosen books ───────────────────────
-    def _select_chapters(self, query: str, books: list[TreeNode]) -> list[TreeNode]:
-        chapters: list[TreeNode] = []
-        for b in books:
-            chapters.extend(self.corpus.chapter_nodes_for_book(b))
-        if not chapters:
-            return []
-        if len(chapters) == 1:
-            return chapters
-
-        if self.use_llm:
-            listing = "\n".join(
-                f"{c.node_id}: {c.title}" for c in chapters
-            )
-            out = chat_json(
-                system_prompt=CHAPTER_SELECT_PROMPT % {"max": settings.tree_max_chapters},
-                user_message=f"Question: {query}\n\nCHAPTERS:\n{listing}",
-                model=settings.small_llm_model,
-            )
-            ids = out.get("chapter_ids") or []
-            picked = [c for c in chapters if c.node_id in ids]
-            if picked:
-                return picked[: settings.tree_max_chapters]
-
-        return self._lexical_top(query, chapters, settings.tree_max_chapters) or chapters
-
-    # ── step 3: gather candidate hadiths ────────────────────────────────────
-    def _collect_candidates(
-        self, chapters: list[TreeNode], books: list[TreeNode]
-    ) -> list[Hadith]:
-        seen: set[str] = set()
-        out: list[Hadith] = []
-        ranges = [c.hadith_range for c in chapters] or [b.hadith_range for b in books]
-        for rng in ranges:
-            for h in self.corpus.hadiths_in_range(rng):
-                if h.id not in seen:
-                    seen.add(h.id)
-                    out.append(h)
-        return out
-
-    # ── scoring & helpers ───────────────────────────────────────────────────
-    def _score(self, query: str, candidates: list[Hadith]) -> list[tuple[Hadith, float]]:
-        q = set(_WORD_RE.findall(query.lower()))
-        scored = []
-        for h in candidates:
-            doc = set(_WORD_RE.findall(h.embedding_document().lower()))
-            overlap = len(q & doc)
-            score = overlap / (len(q) or 1)
-            scored.append((h, min(1.0, score)))
-        scored.sort(key=lambda t: t[1], reverse=True)
-        return scored
-
-    def _lexical_top(self, query: str, nodes: list[TreeNode], k: int) -> list[TreeNode]:
-        q = set(_WORD_RE.findall(query.lower()))
-        ranked = []
-        for n in nodes:
-            text = f"{n.title} {n.summary}".lower()
-            overlap = len(q & set(_WORD_RE.findall(text)))
-            if overlap:
-                ranked.append((n, overlap))
-        ranked.sort(key=lambda t: t[1], reverse=True)
-        return [n for n, _ in ranked[:k]]
-
-    def _to_record(self, h: Hadith) -> HadithRecord:
-        # Bridge the rich Hadith into the legacy HadithRecord the judge expects,
-        # but keep the clean text + canonical reference.
-        rec = HadithRecord(
-            id=h.id, text=h.text_en, book=h.collection, number=str(h.hadith_number)
-        )
-        # Attach extras for richer citations without breaking the dataclass shape.
-        rec.reference = h.reference  # type: ignore[attr-defined]
-        rec.slug = h.slug  # type: ignore[attr-defined]
-        rec.url = h.url  # type: ignore[attr-defined]
-        rec.narrator = h.narrator  # type: ignore[attr-defined]
-        return rec

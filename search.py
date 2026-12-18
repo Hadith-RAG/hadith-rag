@@ -1,119 +1,61 @@
 """
-HadithRAG — Agentic Search CLI
+HadithRAG command line.
 
-3-stage LLM pipeline:
-  Stage 1: Reasoning   (llama3.2:3b)  — query understanding
-  Stage 2: Routing     (llama3.2:3b)  — retrieve or direct answer
-  Stage 3: Judge       (llama3.1:8b)  — validate & compose answer
+    python search.py "What should I say when someone sneezes?"
 
-Usage:
-    python search.py
+Prints the closest hadiths word for word. With GENERATE_ANSWERS=true (and a model of
+8B or larger) it first runs the full pipeline: understand -> route -> judge -> answer.
 """
 
 import sys
-from pathlib import Path
-
-# Ensure project root is on sys.path
-PROJECT_ROOT = Path(__file__).resolve().parent
-sys.path.insert(0, str(PROJECT_ROOT))
 
 from config import settings
-from agents.reasoning import reason
-from agents.router import route
-from agents.judge import judge_and_answer, direct_answer
+from hadith.models import HadithResult
 from retriever.factory import get_retriever
 
 
-def print_header():
-    """Print the application header."""
-    print("=" * 60)
-    print("  HadithRAG — Agentic Search")
-    print(f"  Models: {settings.small_llm_model} (reasoning/routing)")
-    print(f"          {settings.llm_model} (judge/answer)")
-    print(f"  Retrieval mode: {settings.retrieval_mode}")
-    print("=" * 60)
-    print()
+def print_hadiths(results: list[HadithResult]) -> None:
+    for r in results:
+        h = r.record
+        narrator = f"Narrated {h.narrator}: " if h.narrator else ""
+        print(f"\n{h.reference}  ({h.book_name} > {h.chapter_title or '-'})\n{h.url}\n{narrator}{h.text}")
 
 
-def print_stage(stage_num: int, name: str, detail: str = ""):
-    """Print a stage indicator."""
-    print(f"\n[Stage {stage_num}] {name}")
-    if detail:
-        print(f"  → {detail}")
+def generate(query: str, retriever) -> None:
+    from agents.judge import answer, direct_answer, judge, resolve_citations
+    from agents.reasoning import reason
+    from agents.router import route
 
-
-def print_references(citations: list[dict]):
-    """Print referenced hadiths."""
-    if not citations:
+    routing = route(query, reason(query))
+    print(f"Route: {routing['action']}")
+    if routing["action"] == "direct_answer":
+        print(direct_answer(query, lambda token: None))
         return
-
-    print("\n--- Referenced Hadiths ---\n")
-    for c in citations:
-        # Prefer the canonical reference/slug when the retriever provides them.
-        label = c.get("reference") or f"{c['book']} | Hadith #{c['number']}"
-        url = c.get("url")
-        print(f"[{c['index']}] {label} (score: {c['score']:.3f})")
-        if url:
-            print(f"    {url}")
-        # Truncate long texts for display
-        text = c["text"]
-        if len(text) > 200:
-            text = text[:200] + "..."
-        print(f"    {text}")
-        print()
+    results = retriever.retrieve(query, settings.n_results)
+    relevant, _ = judge(query, results)
+    print(f"Judge: {len(relevant)} of {len(results)} relevant\n")
+    text, _ = answer(query, results, relevant, lambda token: None)
+    print(resolve_citations(text, results, relevant))
+    print_hadiths([results[n - 1] for n in relevant])
 
 
 def main():
-    """Main entry point — runs the agentic search pipeline."""
-    print_header()
-
-    query = input("Enter your question: ").strip()
+    query = " ".join(sys.argv[1:]).strip() or input("Enter your question: ").strip()
     if not query:
-        print("No query provided. Exiting.")
         return
-
-    # ─── Stage 1: Reasoning ───────────────────────────────────
-    print_stage(1, "Reasoning", f"Analyzing query with {settings.small_llm_model}...")
-    reasoning = reason(query)
-    print(f"  Intent: {reasoning['intent']}")
-    print(f"  Reformulated: {reasoning['reformulated_query']}")
-    print(f"  Key terms: {', '.join(reasoning['key_terms'])}")
-
-    # ─── Stage 2: Routing ─────────────────────────────────────
-    print_stage(2, "Routing", f"Deciding action with {settings.small_llm_model}...")
-    routing = route(query, reasoning)
-    print(f"  Action: {routing['action']}")
-    print(f"  Reason: {routing['reason']}")
-
-    # ─── Branch: Direct Answer ────────────────────────────────
-    if routing["action"] == "direct_answer":
-        print_stage(3, "Direct Answer", f"Responding with {settings.llm_model}...")
-        direct_answer(query)
-        print()
-        return
-
-    # ─── Branch: Retrieve + Judge ─────────────────────────────
-    print_stage(3, "Retrieval", f"Searching ({settings.retrieval_mode})...")
     retriever = get_retriever()
-    search_query = reasoning.get("reformulated_query") or query
-    results = retriever.retrieve(search_query)
-    if not results:
-        print("  No hadiths found.")
-        judge_and_answer(query, [])
-        print()
+    print(f"Method: {settings.retrieval_mode}")
+    if settings.generate_answers:
+        generate(query, retriever)
         return
-    print(f"  Found {len(results)} hadiths (top score: {results[0].score:.3f})")
 
-    # ─── Stage 4: Judge ───────────────────────────────────────
-    print_stage(
-        4, "Judge & Answer", f"Validating relevance with {settings.llm_model}..."
-    )
-    judgment = judge_and_answer(query, results)
-
-    # Print references if relevant
-    print_references(judgment.get("citations", []))
-
-    print()
+    results = retriever.retrieve(query, settings.n_results)
+    # Only the vector score is comparable between questions.
+    weak = settings.retrieval_mode == "vector" and results[0].score < settings.min_similarity
+    if not results or weak:
+        print("No good match in Sahih al-Bukhari for this question.")
+        return
+    print_hadiths(results)
 
 
 if __name__ == "__main__":
