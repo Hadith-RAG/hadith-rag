@@ -72,8 +72,9 @@ def build(hadiths: list[Hadith]) -> tuple[list[dict], list[dict]]:
         book = books.setdefault(
             bkey, {"name": bname, "name_ar": h.book_name_ar, "chapters": {}}
         )
-        chap = book["chapters"].setdefault(ckey, {"title": ctitle, "numbers": []})
+        chap = book["chapters"].setdefault(ckey, {"title": ctitle, "numbers": [], "ids": []})
         chap["numbers"].append(h.hadith_number)
+        chap["ids"].append(h.id)
 
     tree: list[dict] = []
     manifest: list[dict] = []
@@ -99,11 +100,12 @@ def build(hadiths: list[Hadith]) -> tuple[list[dict], list[dict]]:
             chap_node = TreeNode(
                 node_id=slugs.chapter_node_id(bkey, ckey),
                 type="chapter",
-                title=chap["title"] or f"Chapter {ckey}",
+                title=chap["title"] or f"{book['name']} (no chapter divisions)",
                 book_number=bkey,
                 chapter_number=ckey,
                 summary=_chapter_summary(chap["title"]),
                 hadith_range=_range(chap["numbers"]),
+                hadith_ids=chap["ids"],
                 children=[],
             )
             book_node.children.append(chap_node.node_id)

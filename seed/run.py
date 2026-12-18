@@ -5,6 +5,7 @@ Usage:
     python -m seed.run                 # auto: API if reachable, else data.py
     python -m seed.run --source data   # force legacy data.py (offline)
     python -m seed.run --source api    # force sunnah.com API
+    python -m seed.run --source lk     # full Bukhari, 97 books (recommended)
     python -m seed.run --limit 50      # cap number of hadiths (API paging size)
 
 Output:
@@ -22,7 +23,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 import config  # noqa: F401 — applies the central UTF-8 console fix on import
 from hadith.models import Hadith
-from seed import clean, fetch, slugs, validate as validate_mod
+from seed import clean, fetch, lk, slugs, validate as validate_mod
 
 DATA_DIR = PROJECT_ROOT / "data"
 OUT_PATH = DATA_DIR / "bukhari.hadiths.jsonl"
@@ -45,6 +46,7 @@ def build_hadith(raw: dict) -> Hadith:
         collection_name=slugs.COLLECTION_NAME,
         hadith_number=num,
         reference=slugs.canonical_reference(num),
+        number_verified=raw.get("number_verified", True),
         text_en=body,
         grade="Sahih",
         book_number=book_no,
@@ -60,6 +62,17 @@ def build_hadith(raw: dict) -> Hadith:
     )
 
 
+def make_ids_unique(hadiths: list[Hadith]) -> list[Hadith]:
+    """A few numbers hold two separate texts; suffix the repeats (bukhari-567-b)."""
+    seen: dict[str, int] = {}
+    for h in hadiths:
+        n = seen[h.id] = seen.get(h.id, 0) + 1
+        if n > 1:
+            suffix = chr(ord("a") + n - 1)
+            h.id, h.slug, h.node_id = f"{h.id}-{suffix}", f"{h.slug}{suffix}", f"{h.node_id}{suffix}"
+    return hadiths
+
+
 def load_raw(source: str, limit: int) -> list[dict]:
     if source == "data":
         print("Source: legacy data.py")
@@ -67,6 +80,10 @@ def load_raw(source: str, limit: int) -> list[dict]:
     if source == "api":
         print("Source: sunnah.com API")
         return fetch.from_api(limit=limit)
+
+    if source == "lk":
+        print("Source: LK Hadith Corpus (full Sahih al-Bukhari)")
+        return lk.load()
 
     # auto — try API, fall back to data.py
     try:
@@ -90,13 +107,13 @@ def write_jsonl(hadiths: list[Hadith], path: Path) -> None:
 
 def main():
     parser = argparse.ArgumentParser(description="Seed clean, structured hadiths.")
-    parser.add_argument("--source", choices=["auto", "data", "api"], default="auto")
+    parser.add_argument("--source", choices=["auto", "data", "api", "lk"], default="auto")
     parser.add_argument("--limit", type=int, default=100, help="API page size / cap")
     args = parser.parse_args()
 
     raw = load_raw(args.source, args.limit)
     print(f"Building {len(raw)} structured hadiths...")
-    hadiths = [build_hadith(r) for r in raw]
+    hadiths = make_ids_unique([build_hadith(r) for r in raw])
 
     ok, errors, stats = validate_mod.validate(hadiths)
     print("\n--- Validation ---")
